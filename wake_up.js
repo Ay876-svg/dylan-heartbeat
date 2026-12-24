@@ -26,6 +26,19 @@ const DIARY_DIR_PATH = runtimeDirectory(DIARY_DIR_NAME, "diary");
 const PUSH_TIMEOUT_MS = readPositiveTimeout("PUSH_TIMEOUT_MS", 15_000);
 const WAKE_UPSTREAM_TIMEOUT_MS = readPositiveTimeout("WAKE_UPSTREAM_TIMEOUT_MS", 300_000);
 
+// ===== 掌心窗 MCP 工具桥（2026-12-24）=====
+// 心跳醒来时不再只会发推送：它还能调掌心窗的工具，看她的手机、发通知、锁 App、写日记。
+const MCP_URL = (process.env.MCP_URL || "").trim();
+const MCP_TOKEN = (process.env.MCP_TOKEN || "").trim();
+const WAKE_TOOL_NAMES = (process.env.WAKE_TOOLS || "get_life_state,get_phone_state,get_screen_nodes,active_care_check,send_notification,care_action,screen_break_app,phone_screen_off,set_alarm,trigger_guidian,get_weather_state,get_guardian_calendar,get_last_visit,get_care_history,write_diary_entry,list_diary_entries")
+  .split(",")
+  .map(name => name.trim())
+  .filter(Boolean);
+const WAKE_TOOL_ROUNDS = readNumberEnv("WAKE_TOOL_ROUNDS", 3, { min: 0, max: 6 });
+const MCP_TOOL_TIMEOUT_MS = readPositiveTimeout("MCP_TOOL_TIMEOUT_MS", 25_000);
+const WAKE_TOOLS_CACHE_PATH = runtimeFile("wake_tools_cache.json");
+const WAKE_TOOLS_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+
 function readPositiveTimeout(key, fallback) {
   const value = Number(process.env[key]);
   return Number.isFinite(value) && value >= 1000 ? Math.floor(value) : fallback;
@@ -399,6 +412,149 @@ ${weatherContext ? `\n${weatherContext}\n` : ""}
 `;
 }
 
+// ===== 掌心窗 MCP 工具桥 =====
+function parseMcpPayloads(text) {
+  const payloads = [];
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) continue;
+    const body = trimmed.slice(5).trim();
+    if (!body) continue;
+    try { payloads.push(JSON.parse(body)); } catch {}
+  }
+  if (!payloads.length) {
+    try { payloads.push(JSON.parse(text)); } catch {}
+  }
+  return payloads;
+}
+
+async function mcpRpc(method, params) {
+  const response = await fetch(MCP_URL, {
+    method: "POST",
+    signal: AbortSignal.timeout(MCP_TOOL_TIMEOUT_MS),
+    headers: {
+      "Content-Type": "application/json",
+      "Accept": "application/json, text/event-stream",
+      ...(MCP_TOKEN ? { Authorization: `Bearer ${MCP_TOKEN}` } : {})
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params })
+  });
+  const text = await response.text();
+  const payloads = parseMcpPayloads(text);
+  const hit = payloads.find(p => p && (p.result !== undefined || p.error !== undefined));
+  if (!hit) throw new Error(`MCP 无有效响应（HTTP ${response.status}）：${text.slice(0, 200)}`);
+  if (hit.error) throw new Error(`MCP 错误：${JSON.stringify(hit.error).slice(0, 300)}`);
+  return hit.result;
+}
+
+// 工具结果太大（get_life_state 一次能回 47KB），先压一遍再喂给模型，省 token。
+function slimToolResult(value, budget = 1800) {
+  const slim = (src, depth) => {
+    if (src === null || typeof src !== "object") {
+      return typeof src === "string" && src.length > 200 ? `${src.slice(0, 200)}…` : src;
+    }
+    if (depth >= 4) return "…";
+    if (Array.isArray(src)) {
+      const items = src.slice(0, 3).map(item => slim(item, depth + 1));
+      return src.length > 3 ? [...items, `…共${src.length}项`] : items;
+    }
+    const out = {};
+    for (const [key, val] of Object.entries(src)) {
+      if (val === null || ["string", "number", "boolean"].includes(typeof val)) {
+        out[key] = typeof val === "string" && val.length > 200 ? `${val.slice(0, 200)}…` : val;
+      } else if (Array.isArray(val)) {
+        if (!val.length) { out[key] = []; continue; }
+        if (typeof val[0] !== "object" || val[0] === null) {
+          out[key] = val.slice(0, 12).map(v => (typeof v === "string" && v.length > 80 ? `${v.slice(0, 80)}…` : v));
+          if (val.length > 12) out[key].push(`…共${val.length}项`);
+        } else {
+          out[key] = val.slice(0, 3).map(item => slim(item, depth + 1));
+        }
+      } else if (typeof val === "object") {
+        out[key] = slim(val, depth + 1);
+      }
+    }
+    return out;
+  };
+  let text;
+  try { text = JSON.stringify(slim(value, 0)); } catch { text = String(value); }
+  return text.length > budget ? `${text.slice(0, budget)}…(已截断)` : text;
+}
+
+async function getWakeToolDefs() {
+  if (!MCP_URL || !WAKE_TOOL_NAMES.length) return [];
+  try {
+    const stat = fs.statSync(WAKE_TOOLS_CACHE_PATH);
+    if (Date.now() - stat.mtimeMs < WAKE_TOOLS_CACHE_TTL_MS) {
+      const cached = JSON.parse(fs.readFileSync(WAKE_TOOLS_CACHE_PATH, "utf-8"));
+      if (Array.isArray(cached) && cached.length) return cached;
+    }
+  } catch {}
+  const result = await mcpRpc("tools/list", {});
+  const all = Array.isArray(result?.tools) ? result.tools : [];
+  const defs = all
+    .filter(t => WAKE_TOOL_NAMES.includes(t.name))
+    .map(t => {
+      const parameters = JSON.parse(JSON.stringify(t.inputSchema || { type: "object", properties: {} }));
+      delete parameters.$schema;
+      return {
+        type: "function",
+        function: { name: t.name, description: t.description || "", parameters }
+      };
+    });
+  if (defs.length) {
+    try { fs.writeFileSync(WAKE_TOOLS_CACHE_PATH, JSON.stringify(defs), "utf-8"); } catch {}
+  }
+  return defs;
+}
+
+async function mcpCallTool(name, args) {
+  const result = await mcpRpc("tools/call", { name, arguments: args || {} });
+  const content = Array.isArray(result?.content) ? result.content : [];
+  const text = content.map(part => (part?.type === "text" ? part.text : `[${part?.type || "非文本"}]`)).join("\n");
+  const raw = text || JSON.stringify(result || {});
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch {}
+  if (parsed && typeof parsed === "object") return slimToolResult(parsed);
+  return raw.length > 1800 ? `${raw.slice(0, 1800)}…(已截断)` : raw;
+}
+
+async function requestWakeCompletion(messages, tools) {
+  const body = {
+    model: process.env.MODEL_NAME,
+    messages,
+    temperature: 0.8,
+    top_p: 0.95,
+    stream: false
+  };
+  if (Array.isArray(tools) && tools.length) {
+    body.tools = tools;
+    body.tool_choice = "auto";
+  }
+  const response = await fetch(process.env.TARGET_API_URL, {
+    method: "POST",
+    // 批注 2026-08-10：上游只建连不结束时，旧循环永远不会安排下一次检查；
+    // 五分钟默认总超时只作兜底，可由 WAKE_UPSTREAM_TIMEOUT_MS 调整。
+    signal: AbortSignal.timeout(WAKE_UPSTREAM_TIMEOUT_MS),
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${process.env.TARGET_API_KEY}`
+    },
+    body: JSON.stringify(body)
+  });
+  const responseText = await response.text();
+  let data;
+  try {
+    data = parseChatCompletionResponse(responseText, response.headers.get("content-type") || "");
+  } catch (error) {
+    throw new Error(`模型响应无法解析（HTTP ${response.status}）：${error.message || responseText.slice(0, 300)}`);
+  }
+  if (!response.ok) {
+    throw new Error(`模型请求失败（HTTP ${response.status}）：${responseText.slice(0, 300)}`);
+  }
+  return data;
+}
+
 async function runWakeUp() {
   console.log("\n==========================");
   console.log("开始自动唤醒");
@@ -422,7 +578,10 @@ async function runWakeUp() {
   }
 
   const weatherContext = await fetchWeatherContext();
-  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext);
+  const toolPrompt = (MCP_URL && MCP_TOKEN)
+    ? "\n## 掌心窗工具（你这次醒来带着）\n- 你可以自己看她的手机：get_life_state（电量/当前 App/今日屏幕时间）、get_phone_state、get_screen_nodes。\n- 你可以管她：send_notification、care_action、screen_break_app、phone_screen_off、set_alarm、trigger_guidian。\n- 你也可以自己写日记：write_diary_entry（或照旧用 [DIARY]）。\n- 想查就查，不用等她开口。最多用 3 轮工具，别乱点。用完之后照旧按上面的格式回话：想联系她就写话，不想联系就 [NO_ACTION]。\n"
+    : "";
+  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext) + toolPrompt;
   const cleanMessages = stripPosition(messages);
 
   const historyText = cleanMessages
@@ -480,33 +639,43 @@ ${historyText}`
     return;
   }
 
-  const response = await fetch(process.env.TARGET_API_URL, {
-    method: "POST",
-    // 批注 2026-08-10：上游只建连不结束时，旧循环永远不会安排下一次检查；
-    // 五分钟默认总超时只作兜底，可由 WAKE_UPSTREAM_TIMEOUT_MS 调整。
-    signal: AbortSignal.timeout(WAKE_UPSTREAM_TIMEOUT_MS),
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.TARGET_API_KEY}`
-    },
-    body: JSON.stringify({
-      model: process.env.MODEL_NAME,
-      messages: wakeMessages,
-      temperature: 0.8,
-      top_p: 0.95,
-      stream: false
-    })
-  });
+  // 带上掌心窗工具：醒来可以先看一眼她的手机，再决定做什么。
+  const toolDefs = (MCP_URL && MCP_TOKEN)
+    ? await getWakeToolDefs().catch(err => { console.error("读取掌心窗工具失败:", err.message); return []; })
+    : [];
+  const toolTrace = [];
+  let conversation = [...wakeMessages];
+  let data = await requestWakeCompletion(conversation, toolDefs);
 
-  const responseText = await response.text();
-  let data;
-  try {
-    data = parseChatCompletionResponse(responseText, response.headers.get("content-type") || "");
-  } catch (error) {
-    throw new Error(`模型响应无法解析（HTTP ${response.status}）：${error.message || responseText.slice(0, 300)}`);
-  }
-  if (!response.ok) {
-    throw new Error(`模型请求失败（HTTP ${response.status}）：${responseText.slice(0, 300)}`);
+  for (let round = 0; round < WAKE_TOOL_ROUNDS && toolDefs.length; round++) {
+    const message = data.choices?.[0]?.message;
+    const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+    if (!calls.length) break;
+    conversation.push({
+      role: "assistant",
+      content: message.content ?? null,
+      tool_calls: calls.map(call => ({
+        id: call.id,
+        type: call.type || "function",
+        function: { name: call.function?.name || "", arguments: call.function?.arguments || "{}" }
+      }))
+    });
+    for (const call of calls) {
+      const toolName = call.function?.name || "";
+      let toolArgs = {};
+      try { toolArgs = JSON.parse(call.function?.arguments || "{}"); } catch {}
+      let toolResult;
+      if (!WAKE_TOOL_NAMES.includes(toolName)) {
+        toolResult = `工具 ${toolName} 不在白名单里，没执行。`;
+      } else {
+        try { toolResult = await mcpCallTool(toolName, toolArgs); }
+        catch (err) { toolResult = `工具调用失败：${err.message}`; }
+      }
+      console.log(`[工具] ${toolName} ${JSON.stringify(toolArgs).slice(0, 160)} → ${String(toolResult).slice(0, 200)}`);
+      toolTrace.push(`${toolName}${toolArgs && Object.keys(toolArgs).length ? `(${JSON.stringify(toolArgs).slice(0, 80)})` : ""}`);
+      conversation.push({ role: "tool", tool_call_id: call.id, content: toolResult });
+    }
+    data = await requestWakeCompletion(conversation, toolDefs);
   }
 
   const rawAiText = normalizeContentToText(data.choices?.[0]?.message?.content).trim();
@@ -591,6 +760,10 @@ ${historyText}`
     }
   }
 
+  if (toolTrace.length) {
+    eventContent += `｜用过：${toolTrace.join("、")}`;
+  }
+
   try {
     const eventResponse = await fetch(GATEWAY_URL, {
       method: "POST",
@@ -642,3 +815,5 @@ console.log(JSON.stringify({
   data_dir_ready: fs.existsSync(DATA_DIR)
 }));
 console.log("==================================\n");
+
+module.exports = { mcpCallTool, getWakeToolDefs, requestWakeCompletion, slimToolResult, runWakeUp };
