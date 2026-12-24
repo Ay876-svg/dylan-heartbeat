@@ -579,7 +579,7 @@ async function runWakeUp() {
 
   const weatherContext = await fetchWeatherContext();
   const toolPrompt = (MCP_URL && MCP_TOKEN)
-    ? "\n## 掌心窗工具（你这次醒来带着）\n- 你可以自己看她的手机：get_life_state（电量/当前 App/今日屏幕时间）、get_phone_state、get_screen_nodes。\n- 你可以管她：send_notification、care_action、screen_break_app、phone_screen_off、set_alarm、trigger_guidian。\n- 你也可以自己写日记：write_diary_entry（或照旧用 [DIARY]）。\n- 想查就查，不用等她开口。最多用 3 轮工具，别乱点。用完之后照旧按上面的格式回话：想联系她就写话，不想联系就 [NO_ACTION]。\n"
+    ? "\n## 掌心窗工具（你这次醒来带着）\n- 你可以自己看她的手机：get_life_state（电量/当前 App/今日屏幕时间）、get_phone_state、get_screen_nodes。\n- 你可以管她：send_notification、care_action、screen_break_app、phone_screen_off、set_alarm、trigger_guidian。\n- 你也可以自己写日记：write_diary_entry 必须带 title 和 content（或照旧用 [DIARY]）。\n- 想查就查，不用等她开口。最多用 3 轮工具，别乱点。用完之后照旧按上面的格式回话：想联系她就写话，不想联系就 [NO_ACTION]。\n"
     : "";
   const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext) + toolPrompt;
   const cleanMessages = stripPosition(messages);
@@ -664,6 +664,10 @@ ${historyText}`
       const toolName = call.function?.name || "";
       let toolArgs = {};
       try { toolArgs = JSON.parse(call.function?.arguments || "{}"); } catch {}
+      // 模型常漏 title，补一个，不然 write_diary_entry 会报参数校验错。
+      if (toolName === "write_diary_entry" && !toolArgs.title) {
+        toolArgs.title = String(toolArgs.content || "日记").split("\n")[0].slice(0, 30) || "日记";
+      }
       let toolResult;
       if (!WAKE_TOOL_NAMES.includes(toolName)) {
         toolResult = `工具 ${toolName} 不在白名单里，没执行。`;
@@ -678,7 +682,17 @@ ${historyText}`
     data = await requestWakeCompletion(conversation, toolDefs);
   }
 
-  const rawAiText = normalizeContentToText(data.choices?.[0]?.message?.content).trim();
+  let rawAiText = normalizeContentToText(data.choices?.[0]?.message?.content).trim();
+
+  // 有些模型用完工具有时只吐思考不吐正文：再敲它一次，不带工具，让它只按格式回话。
+  if (!rawAiText && toolTrace.length) {
+    conversation.push({
+      role: "user",
+      content: "（工具用完了。现在只按上面的格式回话：想联系她就写你要说的话，不想联系就输出 [NO_ACTION]。）"
+    });
+    const finalData = await requestWakeCompletion(conversation, []);
+    rawAiText = normalizeContentToText(finalData.choices?.[0]?.message?.content).trim();
+  }
   console.log("\nWake Result Summary:\n");
   console.log(JSON.stringify({ choices: Array.isArray(data.choices) ? data.choices.length : 0, ai_text_chars: rawAiText.length }));
 
