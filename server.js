@@ -546,9 +546,14 @@ app.get("/healthz", async () => ({ status: "ok" }));
 // Models
 // ========================
 app.get("/v1/models", async (req, reply) => {
+  // 批注 2026-12-24：支持 EXTRA_MODEL_NAMES（逗号分隔）把中转站里的其它模型一起列出来，
+  // 方便在 Kelivo 里给同一个网关加备用模型。请求里的 model 名本来就会原样转发。
+  const extra = String(process.env.EXTRA_MODEL_NAMES || "")
+    .split(",").map(s => s.trim()).filter(Boolean);
+  const ids = Array.from(new Set([configuredModelName(), ...extra]));
   reply.send({
     object: "list",
-    data: [{ id: configuredModelName(), object: "model", created: 0, owned_by: "gateway" }]
+    data: ids.map(id => ({ id, object: "model", created: 0, owned_by: "gateway" }))
   });
 });
 
