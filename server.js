@@ -341,20 +341,31 @@ function buildTimeline(kelivoMessages, tsDB) {
     .filter(isRealMessageForTimeline)
     .map(normalizeMessageForTimeline);
 
+  // 批注 2026-12-25：时间戳解析很贵（要扫整段 content 的正则）。
+  // 原来在排序和插入的两层循环里反复调用，15 万 token 的上下文能吃掉两秒。
+  // 这里按消息对象缓存一次解析结果，整个 buildTimeline 只算一遍。
+  const tsCache = new Map();
+  const tsOf = msg => {
+    if (tsCache.has(msg)) return tsCache.get(msg);
+    const value = extractTimestampWithMemory(msg, tsDB);
+    tsCache.set(msg, value);
+    return value;
+  };
+
   const oldSpecialEvents = oldTimeline.filter(isSpecialEvent).sort((a, b) => {
-    const timeA = extractTimestampWithMemory(a, tsDB);
-    const timeB = extractTimestampWithMemory(b, tsDB);
+    const timeA = tsOf(a);
+    const timeB = tsOf(b);
     if (timeA && timeB) return timeA - timeB;
     return 0;
   });
 
   const merged = [...newRealMessages];
   for (const event of oldSpecialEvents) {
-    const eventTime = extractTimestampWithMemory(event, tsDB);
+    const eventTime = tsOf(event);
     if (!eventTime) { merged.push(event); continue; }
     let inserted = false;
     for (let i = 0; i < merged.length; i++) {
-      const msgTime = extractTimestampWithMemory(merged[i], tsDB);
+      const msgTime = tsOf(merged[i]);
       if (msgTime && msgTime >= eventTime) {
         merged.splice(i, 0, event);
         inserted = true;
