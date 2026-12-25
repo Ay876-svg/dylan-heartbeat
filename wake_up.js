@@ -39,6 +39,15 @@ const MCP_TOOL_TIMEOUT_MS = readPositiveTimeout("MCP_TOOL_TIMEOUT_MS", 25_000);
 const WAKE_TOOLS_CACHE_PATH = runtimeFile("wake_tools_cache.json");
 const WAKE_TOOLS_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 
+// ===== 官端余额巡检（2026-12-25）=====
+// 用户要求：官端余额低于 1 元时提醒她，别等断了才充。
+const BALANCE_KEY = String(process.env.DEEPSEEK_BALANCE_KEY || "").trim();
+const BALANCE_ALERT_THRESHOLD = readNumberEnv("BALANCE_ALERT_THRESHOLD", 1, { min: 0 });
+const BALANCE_ALERT_COOLDOWN_MS = readNumberEnv("BALANCE_ALERT_COOLDOWN_HOURS", 12, { min: 1 }) * 3600 * 1000;
+const BALANCE_CHECK_MIN_INTERVAL_MS = 30 * 60 * 1000;
+let lastBalanceCheckAt = 0;
+let lastBalanceAlertAt = 0;
+
 function readPositiveTimeout(key, fallback) {
   const value = Number(process.env[key]);
   return Number.isFinite(value) && value >= 1000 ? Math.floor(value) : fallback;
@@ -799,12 +808,48 @@ function getCheckIntervalMs() {
   return getCheckIntervalMinutes(new Date()) * 60 * 1000;
 }
 
+
+// 官端余额巡检：每隔半小时最多查一次，低于阈值就发一条 ntfy，12 小时内不重复吵。
+async function checkOfficialBalance() {
+  if (!BALANCE_KEY) return;
+  if (Date.now() - lastBalanceCheckAt < BALANCE_CHECK_MIN_INTERVAL_MS) return;
+  lastBalanceCheckAt = Date.now();
+  try {
+    const response = await fetch("https://api.deepseek.com/user/balance", {
+      headers: { Authorization: `Bearer ${BALANCE_KEY}` },
+      signal: AbortSignal.timeout(15_000)
+    });
+    if (!response.ok) {
+      console.log(`官端余额查询失败：HTTP ${response.status}`);
+      return;
+    }
+    const data = await response.json();
+    const infos = Array.isArray(data.balance_infos) ? data.balance_infos : [];
+    const info = infos.find(item => item.currency === "CNY") || infos[0];
+    if (!info) return;
+    const total = Number(info.total_balance);
+    if (!Number.isFinite(total)) return;
+    console.log(`官端余额：${total.toFixed(2)} 元`);
+    if (total <= BALANCE_ALERT_THRESHOLD && Date.now() - lastBalanceAlertAt > BALANCE_ALERT_COOLDOWN_MS) {
+      lastBalanceAlertAt = Date.now();
+      const result = await sendPushNotification({
+        title: "官端余额不多了",
+        body: `官端余额还剩 ${total.toFixed(2)} 元，记得充一点。`
+      });
+      console.log(`余额提醒：${result.ok ? "已发送" : `发送失败（${result.reason || ""}）`}`);
+    }
+  } catch (err) {
+    console.log("官端余额检查出错：", err.message || err);
+  }
+}
+
 async function scheduleNextCheck() {
   try {
     // 发送心跳
     try {
       await fetch(HEARTBEAT_URL, { method: "POST" });
     } catch {}
+    await checkOfficialBalance();
     await runWakeUp();
   } catch (err) {
     console.error("唤醒检查出错:", err);
