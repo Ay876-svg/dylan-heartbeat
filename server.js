@@ -731,14 +731,39 @@ app.post("/v1/chat/completions", async (req, reply) => {
     const requestedStream = body?.stream === true;
 
     // 请求模型
-    const response = await fetch(upstream.url, {
+    const sendTo = async target => fetch(target.url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${upstream.key}`
+        Authorization: `Bearer ${target.key}`
       },
       body: JSON.stringify({ ...body, messages: llmMessages })
     });
+
+    let response;
+    try {
+      response = await sendTo(upstream);
+      // 批注 2026-12-25：中转站偶发 5xx/429 时，悄悄换官端再试一次，别让她白等一轮。
+      if (upstream.label === "relay" && (response.status >= 500 || response.status === 429) && OFFICIAL_API_KEY) {
+        console.log(`中转站返回 HTTP ${response.status}，改走官端兜底`);
+        response = await sendTo({
+          url: OFFICIAL_API_URL,
+          key: OFFICIAL_API_KEY,
+          label: "official-fallback"
+        });
+      }
+    } catch (err) {
+      if (upstream.label === "relay" && OFFICIAL_API_KEY) {
+        console.log(`中转站请求失败（${err.message}），改走官端兜底`);
+        response = await sendTo({
+          url: OFFICIAL_API_URL,
+          key: OFFICIAL_API_KEY,
+          label: "official-fallback"
+        });
+      } else {
+        throw err;
+      }
+    }
 
     const upstreamContentType = response.headers.get("content-type") || "";
     const shouldStreamResponse = requestedStream || upstreamContentType.includes("text/event-stream");

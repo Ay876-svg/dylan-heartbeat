@@ -528,9 +528,11 @@ async function mcpCallTool(name, args) {
   return raw.length > 1800 ? `${raw.slice(0, 1800)}…(已截断)` : raw;
 }
 
-async function requestWakeCompletion(messages, tools) {
+// 批注 2026-12-25：中转站偶尔 502/抽风，醒来一次失败就整轮白醒。
+// 这里给心跳加一条兜底：中转站失败就换官端再试一次（官端 key 用 DEEPSEEK_API_KEY）。
+async function requestWakeCompletionOnce(messages, tools, url, key, model) {
   const body = {
-    model: process.env.MODEL_NAME,
+    model,
     messages,
     temperature: 0.8,
     top_p: 0.95,
@@ -540,14 +542,14 @@ async function requestWakeCompletion(messages, tools) {
     body.tools = tools;
     body.tool_choice = "auto";
   }
-  const response = await fetch(process.env.TARGET_API_URL, {
+  const response = await fetch(url, {
     method: "POST",
     // 批注 2026-08-10：上游只建连不结束时，旧循环永远不会安排下一次检查；
     // 五分钟默认总超时只作兜底，可由 WAKE_UPSTREAM_TIMEOUT_MS 调整。
     signal: AbortSignal.timeout(WAKE_UPSTREAM_TIMEOUT_MS),
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.TARGET_API_KEY}`
+      Authorization: `Bearer ${key}`
     },
     body: JSON.stringify(body)
   });
@@ -562,6 +564,21 @@ async function requestWakeCompletion(messages, tools) {
     throw new Error(`模型请求失败（HTTP ${response.status}）：${responseText.slice(0, 300)}`);
   }
   return data;
+}
+
+async function requestWakeCompletion(messages, tools) {
+  try {
+    return await requestWakeCompletionOnce(
+      messages, tools, process.env.TARGET_API_URL, process.env.TARGET_API_KEY, process.env.MODEL_NAME
+    );
+  } catch (primaryError) {
+    const fallbackUrl = String(process.env.WAKE_FALLBACK_URL || "").trim();
+    const fallbackKey = String(process.env.WAKE_FALLBACK_KEY || process.env.DEEPSEEK_API_KEY || "").trim();
+    const fallbackModel = String(process.env.WAKE_FALLBACK_MODEL || "deepseek-flash").trim();
+    if (!fallbackUrl || !fallbackKey) throw primaryError;
+    console.log(`主上游唤醒失败（${primaryError.message}），改用兜底上游`);
+    return await requestWakeCompletionOnce(messages, tools, fallbackUrl, fallbackKey, fallbackModel);
+  }
 }
 
 async function runWakeUp() {
