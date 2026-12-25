@@ -35,6 +35,21 @@ app.register(require("@fastify/formbody"));
 
 const PORT = Number(process.env.PORT) || 3000;
 const TARGET_API_URL = process.env.TARGET_API_URL;
+
+// 批注 2026-12-25：官端直连路由。模型名命中 OFFICIAL_MODELS 就走官端，其余照旧走中转站。
+// 这样 Kelivo 还连网关（时间线才会更新、心跳才看得见新消息），但聊天本身已经吃到官端价。
+const OFFICIAL_API_URL = (process.env.DEEPSEEK_API_URL || "https://api.deepseek.com/chat/completions").trim();
+const OFFICIAL_API_KEY = String(process.env.DEEPSEEK_API_KEY || process.env.DEEPSEEK_BALANCE_KEY || "").trim();
+const OFFICIAL_MODELS = String(process.env.OFFICIAL_MODELS || "deepseek-flash")
+  .split(",").map(s => s.trim()).filter(Boolean);
+
+function resolveUpstream(model) {
+  const name = String(model || "").trim();
+  if (OFFICIAL_API_KEY && OFFICIAL_MODELS.includes(name)) {
+    return { url: OFFICIAL_API_URL, key: OFFICIAL_API_KEY, label: "official" };
+  }
+  return { url: TARGET_API_URL, key: String(process.env.TARGET_API_KEY || "").trim(), label: "relay" };
+}
 const TIME_ZONE = resolveTimeZone();
 const IS_RAILWAY_RUNTIME = Boolean(
   process.env.RAILWAY_ENVIRONMENT ||
@@ -550,7 +565,7 @@ app.get("/v1/models", async (req, reply) => {
   // 方便在 Kelivo 里给同一个网关加备用模型。请求里的 model 名本来就会原样转发。
   const extra = String(process.env.EXTRA_MODEL_NAMES || "")
     .split(",").map(s => s.trim()).filter(Boolean);
-  const ids = Array.from(new Set([configuredModelName(), ...extra]));
+  const ids = Array.from(new Set([configuredModelName(), ...extra, ...OFFICIAL_MODELS]));
   reply.send({
     object: "list",
     data: ids.map(id => ({ id, object: "model", created: 0, owned_by: "gateway" }))
@@ -697,18 +712,19 @@ app.post("/v1/chat/completions", async (req, reply) => {
       llmMessages.splice(idx, 1);
     }
 
-    if (!TARGET_API_URL || !process.env.TARGET_API_KEY) {
-      return reply.code(500).send({ error: "TARGET_API_URL / TARGET_API_KEY 未配置" });
+    const upstream = resolveUpstream(body?.model);
+    if (!upstream.url || !upstream.key) {
+      return reply.code(500).send({ error: "上游未配置（TARGET_API_URL / TARGET_API_KEY 或官端 key）" });
     }
 
     const requestedStream = body?.stream === true;
 
     // 请求模型
-    const response = await fetch(TARGET_API_URL, {
+    const response = await fetch(upstream.url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${process.env.TARGET_API_KEY}`
+        Authorization: `Bearer ${upstream.key}`
       },
       body: JSON.stringify({ ...body, messages: llmMessages })
     });
