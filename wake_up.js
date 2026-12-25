@@ -47,6 +47,8 @@ const BALANCE_ALERT_COOLDOWN_MS = readNumberEnv("BALANCE_ALERT_COOLDOWN_HOURS", 
 const BALANCE_CHECK_MIN_INTERVAL_MS = 30 * 60 * 1000;
 let lastBalanceCheckAt = 0;
 let lastBalanceAlertAt = 0;
+// 批注 2026-12-25：醒来时可以自己指定下次什么时候再醒（[NEXT:45] 分钟 / [NEXT:2026-12-26 09:00]）。
+let nextWakeAt = null;
 
 function readPositiveTimeout(key, fallback) {
   const value = Number(process.env[key]);
@@ -78,6 +80,24 @@ function getDiaryTimeString(date = new Date()) {
 }
 
 // 批注 2026-07-11：日记只接受模型显式输出的 [DIARY] 块，避免把普通推送内容误写进本地日记。
+// 批注 2026-12-25：从回复里抠出 [NEXT:...]，支持「分钟数」或「YYYY-MM-DD HH:mm」。
+// 取到就从正文里删掉，别让这串东西被当成推送发到手机上。
+function extractNextWake(text) {
+  const raw = String(text || "");
+  const match = raw.match(/\[NEXT:\s*([^\]]+?)\s*\]/i);
+  if (!match) return { nextWakeAt: null, remainingText: raw };
+  const spec = match[1].trim();
+  let target = null;
+  if (/^\d+(\.\d+)?$/.test(spec)) {
+    const minutes = Number(spec);
+    if (Number.isFinite(minutes) && minutes > 0) target = new Date(Date.now() + minutes * 60 * 1000);
+  } else {
+    const parsed = parseTimelineTimestamp(spec);
+    if (parsed) target = parsed;
+  }
+  return { nextWakeAt: target, remainingText: raw.replace(match[0], "").trim() };
+}
+
 function extractDiaryFromResponse(text) {
   const diaryBlocks = [];
   const remainingText = String(text || "").replace(/\[DIARY\]([\s\S]*?)\[\/DIARY\]/gi, (_, content) => {
@@ -418,6 +438,7 @@ ${weatherContext ? `\n${weatherContext}\n` : ""}
 - 如果想联系用户，直接写你想说的话。系统会自动打包成手机推送发送。可以是一句话，也可以第一行作为标题、第二行作为正文。
 - 如果不想联系，只输出：[NO_ACTION]，可附带简短原因（10字以内）。
 - 如果你想写日记，可以额外输出 [DIARY]...[/DIARY]。只有想写时才写，不必每次都写。
+- 如果你想自己决定下次什么时候再被唤醒，可以额外输出 [NEXT:分钟数]（例如 [NEXT:45]），或 [NEXT:2026-12-26 09:00]。不想指定就别写，系统会按默认间隔。
 `;
 }
 
@@ -598,6 +619,15 @@ async function runWakeUp() {
   const now = new Date();
   const diffMinutes = Math.floor((now - lastUserTime) / 1000 / 60);
 
+  // 批注 2026-12-25：模型上次自己约了下次时间，没到点就不醒（巡检和余额检查照常跑）。
+  if (nextWakeAt) {
+    if (Date.now() < nextWakeAt.getTime()) {
+      console.log(`\n还没到自定的唤醒时间（${nextWakeAt.toISOString()}），本次不醒\n`);
+      return;
+    }
+    nextWakeAt = null;
+  }
+
   if (!shouldWake(lastUserTime)) {
     console.log("\n暂不需要唤醒\n");
     return;
@@ -722,7 +752,12 @@ ${historyText}`
   console.log("\nWake Result Summary:\n");
   console.log(JSON.stringify({ choices: Array.isArray(data.choices) ? data.choices.length : 0, ai_text_chars: rawAiText.length }));
 
-  const diaryResult = extractDiaryFromResponse(rawAiText);
+  const nextResult = extractNextWake(rawAiText);
+  if (nextResult.nextWakeAt) {
+    nextWakeAt = nextResult.nextWakeAt;
+    console.log(`模型指定下次唤醒：${nextWakeAt.toISOString()}`);
+  }
+  const diaryResult = extractDiaryFromResponse(nextResult.remainingText);
   const diarySaved = appendDiaryEntry(diaryResult.diaryContent);
   const aiText = diaryResult.remainingText;
 
