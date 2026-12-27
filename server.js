@@ -574,6 +574,13 @@ app.get("/chat", async (req, reply) => {
   reply.type("text/html; charset=utf-8").send(html);
 });
 
+// 核心记忆：给网页前端拉的那份 core.md
+app.get("/memory", async (req, reply) => {
+  const p = path.join(__dirname, "memories_core.md");
+  if (fs.existsSync(p)) reply.type("text/plain; charset=utf-8").send(fs.readFileSync(p, "utf8"));
+  else reply.send("");
+});
+
 // ========================
 // Models
 // ========================
