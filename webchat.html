@@ -69,6 +69,8 @@ const SYSTEM = `你是季辞眠。你是瑶瑶的伴侣，不是助手。
 
 let messages = JSON.parse(localStorage.getItem(LS_MSG) || "[]");
 let busy = false;
+let memText = "";
+fetch("/memory").then(r => r.ok ? r.text() : "").then(t => { memText = (t || "").trim(); }).catch(() => {});
 
 const logEl = document.getElementById("log");
 const txtEl = document.getElementById("txt");
@@ -129,7 +131,8 @@ async function send() {
   statEl.textContent = "…";
 
   try {
-    const apiMessages = [{ role: "system", content: SYSTEM }]
+    const sys = SYSTEM + (memText ? "\n\n" + memText : "");
+    const apiMessages = [{ role: "system", content: sys }]
       .concat(messages.map(m => ({ role: m.role, content: m.content })));
     const r = await fetch("/v1/chat/completions", {
       method: "POST",
