@@ -118,7 +118,17 @@ function renderAll() {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
-function add(m) { messages.push(m); save(); renderAll(); }
+function add(m) { messages.push(m); save(); renderAll(); syncLog(); }
+
+function syncLog() {
+  try {
+    fetch("/chatlog", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + key() },
+      body: JSON.stringify({ messages })
+    }).catch(() => {});
+  } catch (e) {}
+}
 
 async function send() {
   if (busy) return;
