@@ -581,6 +581,25 @@ app.get("/memory", async (req, reply) => {
   else reply.send("");
 });
 
+// 网页端聊天记录同步：前端聊完往这儿存一份，Kelivo 那边能来翻（2026-12-27）
+app.get("/chatlog", async (req, reply) => {
+  const k = readEnvValue("GATEWAY_API_KEY");
+  const auth = String(req.headers.authorization || "");
+  if (k && auth !== `Bearer ${k}`) return reply.code(401).send({ error: "需要 key" });
+  const file = runtimeFile("webchat_log.json");
+  if (fs.existsSync(file)) reply.type("application/json; charset=utf-8").send(fs.readFileSync(file, "utf8"));
+  else reply.send({ messages: [] });
+});
+
+app.post("/chatlog", async (req, reply) => {
+  const k = readEnvValue("GATEWAY_API_KEY");
+  const auth = String(req.headers.authorization || "");
+  if (k && auth !== `Bearer ${k}`) return reply.code(401).send({ error: "需要 key" });
+  const msgs = Array.isArray(req.body && req.body.messages) ? req.body.messages : [];
+  writeJsonAtomicSync(runtimeFile("webchat_log.json"), { updated_at: new Date().toISOString(), messages: msgs });
+  reply.send({ ok: true, count: msgs.length });
+});
+
 // ========================
 // Models
 // ========================
