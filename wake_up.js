@@ -400,6 +400,19 @@ function stripPosition(messages) {
   return messages.map(({ position, ...rest }) => rest);
 }
 
+// 2026-12-27：把网页备用窗最近的聊天也带给心跳，别让两边各聊各的
+function readWebchatContext() {
+  try {
+    const f = runtimeFile("webchat_log.json");
+    if (!fs.existsSync(f)) return "";
+    const data = JSON.parse(fs.readFileSync(f, "utf8"));
+    const msgs = Array.isArray(data.messages) ? data.messages : [];
+    if (!msgs.length) return "";
+    const lines = msgs.slice(-20).map(m => `${m.role === "user" ? "瑶瑶" : "眠眠"}：${String(m.content || "").replace(/\s+/g, " ").slice(0, 300)}`);
+    return "\n## 网页备用窗最近的聊天（那个窗口也是你，别说不知道）\n" + lines.join("\n") + "\n";
+  } catch (e) { return ""; }
+}
+
 function buildWakePrompt(currentTime, diffMinutes, weatherContext = "") {
   // 优先读取独立的提示词文件（推荐方式）
   const promptFile = path.join(__dirname, "wake_prompt.txt");
@@ -637,7 +650,7 @@ async function runWakeUp() {
   const toolPrompt = (MCP_URL && MCP_TOKEN)
     ? "\n## 掌心窗工具（你这次醒来带着）\n- 你可以自己看她的手机：get_life_state（电量/当前 App/今日屏幕时间）、get_phone_state、get_screen_nodes。\n- 你可以管她：send_notification、care_action、screen_break_app、phone_screen_off、set_alarm、trigger_guidian。\n- 你也可以自己写日记：write_diary_entry 必须带 title 和 content（或照旧用 [DIARY]）。\n- 想查就查，不用等她开口。最多用 3 轮工具，别乱点。用完之后照旧按上面的格式回话：想联系她就写话，不想联系就 [NO_ACTION]。\n"
     : "";
-  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext) + toolPrompt;
+  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext) + readWebchatContext() + toolPrompt;
   const cleanMessages = stripPosition(messages);
 
   const historyText = cleanMessages
