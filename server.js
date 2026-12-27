@@ -568,6 +568,12 @@ app.addHook("onRequest", (req, reply, done) => {
 
 app.get("/healthz", async () => ({ status: "ok" }));
 
+// 备用窗：Kelivo 崩了也能聊的一个最简网页（2026-12-27）
+app.get("/chat", async (req, reply) => {
+  const html = fs.readFileSync(path.join(__dirname, "webchat.html"), "utf8");
+  reply.type("text/html; charset=utf-8").send(html);
+});
+
 // ========================
 // Models
 // ========================
