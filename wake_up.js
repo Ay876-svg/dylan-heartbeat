@@ -393,6 +393,15 @@ function getLastUserTime(messages) {
       if (parsed) return parsed;
     }
   }
+  // 批注 2026-12-29：时间线里偶尔匹配不到时间戳（12-27 起就有），
+  // 兜底用 server.js 在收到用户消息时记下的最后发言时间。
+  try {
+    const f = runtimeFile("last_user_activity.json");
+    if (fs.existsSync(f)) {
+      const data = JSON.parse(fs.readFileSync(f, "utf8"));
+      if (data && data.time) return new Date(data.time);
+    }
+  } catch (e) {}
   return null;
 }
 

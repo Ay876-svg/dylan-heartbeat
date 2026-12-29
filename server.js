@@ -631,6 +631,13 @@ app.post("/v1/chat/completions", async (req, reply) => {
     }));
 
     const kelivoMessages = body.messages || [];
+    // 批注 2026-12-29：记下最后一次用户发言时间，给心跳的时间戳兜底用
+    try {
+      const lastMsg = kelivoMessages[kelivoMessages.length - 1];
+      if (lastMsg && lastMsg.role === "user") {
+        writeJsonAtomicSync(runtimeFile("last_user_activity.json"), { time: Date.now() });
+      }
+    } catch (e) {}
     const oldTimeline = loadTimeline();
 
     const tsDB = loadTimestampDB();
