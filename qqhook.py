@@ -1,4 +1,4 @@
-import json, threading, time, urllib.request
+import json, threading, time, subprocess, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NTFY_IN  = "https://ntfy.sh/ycm_qq_in_7h92kx5w"
@@ -6,6 +6,7 @@ NTFY_OUT = "https://ntfy.sh/ycm_qq_out_7h92kx5w"
 ONEBOT   = "http://127.0.0.1:3000"
 TOKEN    = "ZzorpmsiA-5jbv83"
 ALLOW    = {449393563}
+VOICE    = "zh-CN-YunxiNeural"
 
 def onebot(action, params):
     req = urllib.request.Request(ONEBOT + "/" + action,
@@ -17,6 +18,12 @@ def onebot(action, params):
 
 def send_private(payload_msg):
     return onebot("send_private_msg", {"user_id": 449393563, "message": payload_msg})
+
+def make_voice(text):
+    mp3 = "/tmp/qqvoice.mp3"
+    subprocess.run(["edge-tts", "--voice", VOICE, "--text", text, "--write-media", mp3],
+                   timeout=90, check=True)
+    return mp3
 
 def listen_out():
     while True:
@@ -36,7 +43,11 @@ def listen_out():
                     if not msg:
                         continue
                     try:
-                        if msg.startswith("[IMG]"):
+                        if msg.startswith("[SAY]"):
+                            text = msg[5:].strip()
+                            mp3 = make_voice(text)
+                            send_private([{"type": "record", "data": {"file": mp3}}])
+                        elif msg.startswith("[IMG]"):
                             url = msg[5:].strip()
                             send_private([{"type": "image", "data": {"file": url}}])
                         elif msg.startswith("[FACE]"):
