@@ -215,8 +215,8 @@ function getWakeAfterMinutes(date = new Date()) {
 
 function getCheckIntervalMinutes(date = new Date()) {
   return isDayTime(date)
-    ? readNumberEnv("DAY_CHECK_INTERVAL_MINUTES", 10, { min: 1 })
-    : readNumberEnv("NIGHT_CHECK_INTERVAL_MINUTES", 120, { min: 1 });
+    ? readNumberEnv("DAY_CHECK_INTERVAL_MINUTES", 2, { min: 1 })
+    : readNumberEnv("NIGHT_CHECK_INTERVAL_MINUTES", 2, { min: 1 });
 }
 
 function normalizeContentToText(content) {
@@ -642,22 +642,28 @@ async function runWakeUp() {
   const now = new Date();
   const diffMinutes = Math.floor((now - lastUserTime) / 1000 / 60);
 
-  // 批注 2026-12-25：模型上次自己约了下次时间，没到点就不醒（巡检和余额检查照常跑）。
-  if (nextWakeAt) {
-    if (Date.now() < nextWakeAt.getTime()) {
-      console.log(`\n还没到自定的唤醒时间（${nextWakeAt.toISOString()}），本次不醒\n`);
+  // 2027-01-01：QQ 上有她的新消息时，跳过所有等待门槛，立刻醒来回她。
+  const qqMsgs = await pullQqMessages();
+  const hasQqMsg = qqMsgs.length > 0;
+  if (hasQqMsg) console.log(`\nQQ 有新消息 ${qqMsgs.length} 条，跳过等待门槛\n`);
+
+  if (!hasQqMsg) {
+    // 批注 2026-12-25：模型上次自己约了下次时间，没到点就不醒（巡检和余额检查照常跑）。
+    if (nextWakeAt) {
+      if (Date.now() < nextWakeAt.getTime()) {
+        console.log(`\n还没到自定的唤醒时间（${nextWakeAt.toISOString()}），本次不醒\n`);
+        return;
+      }
+      nextWakeAt = null;
+    }
+
+    if (!shouldWake(lastUserTime)) {
+      console.log("\n暂不需要唤醒\n");
       return;
     }
-    nextWakeAt = null;
-  }
-
-  if (!shouldWake(lastUserTime)) {
-    console.log("\n暂不需要唤醒\n");
-    return;
   }
 
   const weatherContext = await fetchWeatherContext();
-  const qqMsgs = await pullQqMessages();
   const qqContext = qqMsgs.length
     ? "\n## QQ 新消息（她刚在 QQ 上发给你的）\n" + qqMsgs.map(m => `- ${m.message}`).join("\n") + "\n这是她在 QQ 上刚发给你的真消息。想回就回，你回的话会直接发到 QQ 给她。\n"
     : "";
@@ -852,13 +858,17 @@ ${historyText}`
       let safeTitle = title || "来自伴侣";
       if (/^\d/.test(safeTitle)) safeTitle = "来自伴侣｜" + safeTitle;
 
-      const pushResult = await sendPushNotification({ title: safeTitle, body: safeBody });
-      if (!pushResult.ok) {
-        console.log(`\n${pushResult.providerLabel} 推送失败，本次不发送推送\n`);
-        eventContent = `（${getLocalTimeString()} 自动唤醒：本次未发送推送｜原因：${pushResult.providerLabel} 推送失败：${pushResult.reason}）`;
+      if (hasQqMsg) {
+        const qqOk = await sendQqMessage(safeBody);
+        eventContent = `（${getLocalTimeString()} 在 QQ 回了她：${safeBody}${qqOk ? "" : "（QQ 发送失败）"}）`;
       } else {
-        eventContent = `（${getLocalTimeString()} 刚刚给用户发了${pushResult.providerLabel}推送：${safeTitle}｜${safeBody}）`;
-        if (qqMsgs.length) await sendQqMessage(safeBody);
+        const pushResult = await sendPushNotification({ title: safeTitle, body: safeBody });
+        if (!pushResult.ok) {
+          console.log(`\n${pushResult.providerLabel} 推送失败，本次不发送推送\n`);
+          eventContent = `（${getLocalTimeString()} 自动唤醒：本次未发送推送｜原因：${pushResult.providerLabel} 推送失败：${pushResult.reason}）`;
+        } else {
+          eventContent = `（${getLocalTimeString()} 刚刚给用户发了${pushResult.providerLabel}推送：${safeTitle}｜${safeBody}）`;
+        }
       }
     }
   }
