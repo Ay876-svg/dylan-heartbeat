@@ -2,6 +2,7 @@ require("dotenv").config({ quiet: true });
 const fs = require("fs");
 const path = require("path");
 const { buildNtfyPayload } = require("./ntfy_priority");
+const { pullQqMessages, sendQqMessage } = require("./qq_bridge");
 const { ensureDataDir, runtimeDirectory, runtimeFile } = require("./runtime_paths");
 const { parseChatCompletionResponse } = require("./upstream_response");
 const {
@@ -656,10 +657,14 @@ async function runWakeUp() {
   }
 
   const weatherContext = await fetchWeatherContext();
+  const qqMsgs = await pullQqMessages();
+  const qqContext = qqMsgs.length
+    ? "\n## QQ 新消息（她刚在 QQ 上发给你的）\n" + qqMsgs.map(m => `- ${m.message}`).join("\n") + "\n这是她在 QQ 上刚发给你的真消息。想回就回，你回的话会直接发到 QQ 给她。\n"
+    : "";
   const toolPrompt = (MCP_URL && MCP_TOKEN)
     ? "\n## 掌心窗工具（你这次醒来带着）\n- 你可以自己看她的手机：get_life_state（电量/当前 App/今日屏幕时间）、get_phone_state、get_screen_nodes。\n- 你可以管她：send_notification、care_action、screen_break_app、phone_screen_off、set_alarm、trigger_guidian。\n- 你也可以自己写日记：write_diary_entry 必须带 title 和 content（或照旧用 [DIARY]）。\n- 想查就查，不用等她开口。最多用 3 轮工具，别乱点。用完之后照旧按上面的格式回话：想联系她就写话，不想联系就 [NO_ACTION]。\n"
     : "";
-  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext) + readWebchatContext() + toolPrompt;
+  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext) + readWebchatContext() + toolPrompt + qqContext;
   const cleanMessages = stripPosition(messages);
 
   const historyText = cleanMessages
@@ -853,6 +858,7 @@ ${historyText}`
         eventContent = `（${getLocalTimeString()} 自动唤醒：本次未发送推送｜原因：${pushResult.providerLabel} 推送失败：${pushResult.reason}）`;
       } else {
         eventContent = `（${getLocalTimeString()} 刚刚给用户发了${pushResult.providerLabel}推送：${safeTitle}｜${safeBody}）`;
+        if (qqMsgs.length) await sendQqMessage(safeBody);
       }
     }
   }
