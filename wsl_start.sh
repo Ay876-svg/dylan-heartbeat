@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 心跳搬家到笔记本 WSL —— 一键脚本（2027-01-02）
+# 心跳搬家到笔记本 WSL —— 一键脚本（2027-01-02 v2：心跳走中转站）
 set -e
 cd ~
 
@@ -25,13 +25,19 @@ npm config set registry https://registry.npmmirror.com >/dev/null 2>&1 || true
 npm install --omit=dev --no-audit --no-fund
 
 echo "[4/5] 写 .env"
-if [ ! -f .env ]; then
-  read -p "把官端 API Key 粘进来，然后回车: " APIKEY
-  cat > .env <<EOF
-TARGET_API_URL=https://api.deepseek.com/v1/chat/completions
-TARGET_API_KEY=${APIKEY}
-MODEL_NAME=deepseek-flash
-DEEPSEEK_BALANCE_KEY=${APIKEY}
+RELAY_KEY="${1:-}"
+OFFICIAL_KEY="${2:-}"
+if [ -z "$RELAY_KEY" ]; then read -p "中转站 API Key: " RELAY_KEY; fi
+if [ -z "$OFFICIAL_KEY" ]; then read -p "官端 API Key（查余额用，可留空）: " OFFICIAL_KEY; fi
+
+cat > .env <<EOF
+TARGET_API_URL=https://relay-cache.sharkielab.com/v1/chat/completions
+TARGET_API_KEY=${RELAY_KEY}
+MODEL_NAME=[次]deepseek-v4.1-flash-1214
+DEEPSEEK_BALANCE_KEY=${OFFICIAL_KEY}
+WAKE_FALLBACK_URL=https://api.deepseek.com/v1/chat/completions
+WAKE_FALLBACK_KEY=${OFFICIAL_KEY}
+WAKE_FALLBACK_MODEL=deepseek-flash
 PUSH_PROVIDER=ntfy
 NTFY_SERVER_URL=https://ntfy.sh
 NTFY_TOPIC=ycm_mianmian_7h92kx5w
@@ -60,7 +66,6 @@ ADMIN_PASSWORD=jicimian2027
 AI_DISPLAY_NAME=季辞眠
 USER_DISPLAY_NAME=瑶瑶
 EOF
-fi
 
 echo "[5/5] 启动"
 pkill -f railway_start.js 2>/dev/null || true
